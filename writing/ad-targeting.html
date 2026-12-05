@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="black">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Picking ads for a request in under a millisecond | Akhil Bodahanapati</title>
+    <meta name="description" content="A toy ad targeting engine in Go: a bitmap index over 2M ads, budget pacing, and frequency caps, with real numbers from a laptop.">
+    <script>try{if(localStorage.getItem('theme')==='white')document.documentElement.setAttribute('data-theme','white')}catch(e){}</script>
+    <link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/site.css">
+    <style>
+    .prose table{font-family:'Inter',system-ui,sans-serif;font-size:15px;line-height:1.45}
+    .prose th{font-size:13px}
+    .prose td.n,.prose th.n{text-align:right;padding-left:16px;padding-right:0}
+    .prose td.n{font-family:'JetBrains Mono',ui-monospace,monospace;font-size:14px;white-space:nowrap}
+    .prose td.bad{color:#e07070}
+    .prose .note{color:var(--muted);font-size:14px}
+    </style>
+    
+    <link rel="icon" type="image/svg+xml" href="/assets/images/favicon.svg">
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-8PGT98XQTN"></script>
+    <script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-8PGT98XQTN');</script>
+</head>
+<body>
+    
+    <div class="page">
+        <header class="site-header">
+            <a class="site-name" href="/">Akhil Bodahanapati</a>
+            <div class="header-right">
+                <nav class="tabs"><a href="/">Home</a><a href="/projects.html">Projects</a><a href="/writing.html" aria-current="page">Writing</a></nav>
+                <div class="theme-switch" role="group" aria-label="Theme">
+                    <button type="button" data-theme="black" aria-pressed="true">black</button>
+                    <button type="button" data-theme="white" aria-pressed="false">white</button>
+                </div>
+            </div>
+        </header>
+        <main>
+            <a class="back" href="/writing.html">&larr; Writing</a>
+            <h1>Picking ads for a request in under a millisecond</h1>
+            <div class="meta-line">Dec 2026 · Go, roaring bitmaps · <a class="inline-link" href="https://github.com/AkhilBod/ad-targeting-engine" target="_blank" rel="noopener">github.com/AkhilBod/ad-targeting-engine</a></div>
+            <article class="prose">
+<p>When you open a feed, something has to decide which ads you see. Out of millions of live ads, it needs the ones that target your country, your age, and something you're into, then the best few of those, and it has a few milliseconds to do it. I wanted to see how far I could get on that with a laptop and Go.</p>
+<p>Short version: 2 million ads, about 0.3 ms per request, and the slow part wasn't the part I expected. I also built the two things that sit around ad selection, budget pacing and frequency caps, and ran simulations on both.</p>
+<p>All numbers are from an M3 MacBook Air on synthetic data, so treat them as relative, not as what a real ad server does.</p>
+
+<h2>The data</h2>
+<p>I generated 2M ads in 20,000 campaigns. Each ad can target some of 80 regions, some of 6 age bands, and some of 400 interests. 70% target specific regions, 60% target ages, 80% target interests. The rest say "anyone". Region and interest popularity follow a Zipf curve, so a few interests (think "gaming") show up on a lot of ads and most show up on very few.</p>
+<p>A request is a user: one region, one age band, and 3 to 10 interests. An ad matches if every targeting rule it has includes the user. Each ad has a bid and a predicted click rate, and the score is bid times click rate.</p>
+
+<h2>First version: scan everything</h2>
+<p>The baseline loops over all 2M ads and checks each one. 24.5 ms at p50, 63.7 ms at p99. Too slow, but it's useful as the answer key. Every test compares the index against it.</p>
+
+<h2>Bitmaps</h2>
+<p>The index keeps one bitmap per region, per age band, and per interest, where bit <i>i</i> is set if ad <i>i</i> matches. Ads that say "any region" are put in every region bitmap up front, so a lookup is just:</p>
+<p>(ads for this region) AND (ads for this age) AND (ads for any of these interests, OR ads with no interest targeting)</p>
+<p>I used roaring bitmaps, which compress well and do these ANDs and ORs fast. Lookup took 0.33 ms. The whole request took 4.46 ms.</p>
+<p>The candidate count explained it. The median request matched 220,000 ads, and some matched over 500,000. The lookup was fast, and then I was pulling 220K ads out of the bitmap and running them through a heap to get the top 10. Ranking was 4.3 ms of the 4.46.</p>
+
+<h2>Sorting the IDs instead of the results</h2>
+<p>The fix was to give ads their IDs in score order. Ad 0 has the best score, ad 1 the next best, and so on. Then the top 10 matches are just the first 10 set bits in the result, and the bitmap iterator hands those over in order. No heap, no looking at the other 219,990.</p>
+<p>Ranking went from 4.3 ms to about 200 ns. The catch is that scores change, so a real system would have to rebuild or re-sort the index every so often. Here I build it once.</p>
+<p>I also precomputed region AND age for all 480 combinations, which saves one AND per request and costs more memory.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Version</th><th class="n">p50</th><th class="n">p99</th><th class="n">QPS, 8 workers</th><th class="n">Memory</th></tr></thead>
+<tbody>
+<tr><td>Scan every ad</td><td class="n">24.5 ms</td><td class="n">63.7 ms</td><td class="n">-</td><td class="n">-</td></tr>
+<tr><td>Bitmaps + heap</td><td class="n">4.46 ms</td><td class="n">7.63 ms</td><td class="n">519</td><td class="n">41 MB</td></tr>
+<tr><td>Score-ordered IDs</td><td class="n">0.33 ms</td><td class="n">1.42 ms</td><td class="n">4,219</td><td class="n">67 MB</td></tr>
+<tr><td>+ region/age precompute</td><td class="n">0.29 ms</td><td class="n">1.20 ms</td><td class="n">7,218</td><td class="n">184 MB</td></tr>
+</tbody>
+</table></div>
+<p class="note">p50 and p99 are single-threaded. Memory is bitmap size only.</p>
+<p>The QPS number doesn't scale cleanly. One worker does 3,395 QPS and eight do 7,218, and p99 climbs to 9.3 ms with eight. The M3 has 4 fast cores and 4 slow ones, and the OR over interest bitmaps allocates a fresh bitmap every request. I tried raising GOGC to see if it was the garbage collector and it got worse, so I think it's memory bandwidth and allocation, not GC pauses. Reusing buffers is the next thing I'd try.</p>
+
+<h2>Pacing</h2>
+<p>If a campaign has $6 for the day and you just spend it whenever it wins, it wins a lot right after midnight, when traffic is low and there's not much competition. Then it runs out, and it isn't there at 9 pm when most people are on.</p>
+<p>I simulated a day: 2,000 campaigns, 1M requests, and a traffic curve with a small lunch bump and a big evening peak. Without pacing:</p>
+<ul>
+<li>418 campaigns were out of money by noon, 748 by 6 pm.</li>
+<li>The average price of 1,000 impressions was $14.64 at midnight and $8.16 at 10 pm. Advertisers were paying the most for the worst hours.</li>
+</ul>
+<p>The paced version gives each campaign a token bucket. Tokens drip in following the traffic curve, so a campaign can only spend about as much in an hour as that hour's share of traffic. The bucket holds at most an hour's worth, so a quiet stretch can't save up enough to blow the budget later.</p>
+<div class="table-wrap"><table>
+<thead><tr><th></th><th class="n">Out of budget by noon</th><th class="n">By 6 pm</th><th class="n">CPM range</th><th class="n">Total spend</th></tr></thead>
+<tbody>
+<tr><td>No pacing</td><td class="n bad">418</td><td class="n bad">748</td><td class="n">$8.16 to $14.64</td><td class="n">$9,855</td></tr>
+<tr><td>Token buckets</td><td class="n">0</td><td class="n">0</td><td class="n">$9.76 to $9.85</td><td class="n">$9,817</td></tr>
+</tbody>
+</table></div>
+<p>Total spend barely moved, which is what you want. The money just lands in the evening now. My first traffic curve used a sine wave and put the low point at 9 am, which is not when people sleep. I swapped it for two bumps.</p>
+
+<h2>Frequency caps</h2>
+<p>A cap is "don't show this user more than 3 ads from this campaign per day". The obvious way to build it is to count impressions from a log. The problem is the log is behind. If it takes 10 seconds for an impression to be counted, a user scrolling through a feed can get served the same campaign several more times before the counter knows.</p>
+<p>I simulated 5,000 users loading feeds of 5 ads, about 150K loads and 748K ads served, with a cap of 3. I also made 3% of impression events arrive twice, since logging pipelines do that.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Counter</th><th class="n">Served over cap</th><th class="n">Pairs blocked early</th></tr></thead>
+<tbody>
+<tr><td>Log, no lag</td><td class="n">0%</td><td class="n bad">14,774</td></tr>
+<tr><td>Log, 2 s lag</td><td class="n bad">2.42%</td><td class="n">13,323</td></tr>
+<tr><td>Log, 10 s lag</td><td class="n bad">12.44%</td><td class="n">7,485</td></tr>
+<tr><td>Log, 30 s lag</td><td class="n bad">34.71%</td><td class="n">1,392</td></tr>
+<tr><td>Log, 10 s lag, dedup</td><td class="n bad">12.89%</td><td class="n">0</td></tr>
+<tr><td>Reserve when the ad is picked</td><td class="n">0%</td><td class="n">0</td></tr>
+</tbody>
+</table></div>
+<p>There are two separate bugs here. Lag lets users go over the cap. Duplicates do the opposite: a user hits the cap after seeing the ad twice, so the advertiser loses an impression they were allowed to have. Dedup fixes the duplicates and does nothing for lag.</p>
+<p>What fixed both was counting at the moment the ad is chosen instead of when the impression comes back. The selection step reserves the slot, and the log just confirms it. In a real system that counter has to be shared across servers, which is its own problem, but in one process it took over-delivery to zero.</p>
+
+<h2>What I'd change</h2>
+<p>The data is made up, and the Zipf curve and targeting rates are guesses. Real ads probably match far fewer users per request, which would make the heap version look better than it does here.</p>
+<p>The score-ordered trick depends on scores that don't change between rebuilds. Real click predictions depend on the user, so you'd use the order as a rough first cut and re-rank the top few hundred with the real model.</p>
+<p>And everything runs in one process. Splitting the index across machines and keeping the cap counters consistent between them is where this would get hard.</p>
+<p>The code is on <a href="https://github.com/AkhilBod/ad-targeting-engine" target="_blank" rel="noopener">GitHub</a>, with the benchmark and both simulations.</p>
+            </article>
+        </main>
+        <footer class="site-footer">
+            <span>&copy; 2026 Akhil Bodahanapati</span>
+            <nav>
+                <a href="https://github.com/AkhilBod" target="_blank" rel="noopener">GitHub</a>
+                <a href="https://linkedin.com/in/akhil-bod" target="_blank" rel="noopener">LinkedIn</a>
+                <a href="mailto:akkiisan9@gmail.com">Email</a>
+            </nav>
+        </footer>
+    </div>
+    <script src="/site.js"></script>
+    
+</body>
+</html>
