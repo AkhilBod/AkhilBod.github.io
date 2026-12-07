@@ -37,7 +37,7 @@
         <main>
             <a class="back" href="/writing.html">&larr; Writing</a>
             <h1>Storing messages that delete themselves</h1>
-            <div class="meta-line">Nov 2026 · Go, SQLite · <a class="inline-link" href="https://github.com/AkhilBod/ephemeral-store" target="_blank" rel="noopener">github.com/AkhilBod/ephemeral-store</a></div>
+            <div class="meta-line"><time datetime="2026-11-07">Nov 7, 2026</time> · Go, SQLite · <a class="inline-link" href="https://github.com/AkhilBod/ephemeral-store" target="_blank" rel="noopener">github.com/AkhilBod/ephemeral-store</a></div>
             <article class="prose">
 <p>Most databases are built around keeping data. A disappearing-message app spends a lot of its time getting rid of it. Every opened message has to go, and every unopened one has to go once it's old enough. I wanted to know how much it costs to do that the normal way, with row deletes, and whether a storage layout built around deletion does better.</p>
 <p>Short version: on a simulated 45 days of chat, a simple segment-file store in Go was about 7x faster than SQLite in total, and inbox reads were about 3x faster. But my first version used 10x more disk than it needed to, and fixing that took a compaction step I hadn't planned on.</p>
