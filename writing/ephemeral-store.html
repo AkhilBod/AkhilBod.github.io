@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="black">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Storing messages that delete themselves | Akhil Bodahanapati</title>
+    <meta name="description" content="A Go storage engine for disappearing messages that expires data by deleting files, compared with SQLite over 45 simulated days.">
+    <script>try{if(localStorage.getItem('theme')==='white')document.documentElement.setAttribute('data-theme','white')}catch(e){}</script>
+    <link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/site.css">
+    <style>
+    .prose table{font-family:'Inter',system-ui,sans-serif;font-size:15px;line-height:1.45}
+    .prose th{font-size:13px}
+    .prose td.n,.prose th.n{text-align:right;padding-left:16px;padding-right:0}
+    .prose td.n{font-family:'JetBrains Mono',ui-monospace,monospace;font-size:14px;white-space:nowrap}
+    .prose td.bad{color:#e07070}
+    .prose .note{color:var(--muted);font-size:14px}
+    </style>
+    
+    <link rel="icon" type="image/svg+xml" href="/assets/images/favicon.svg">
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-8PGT98XQTN"></script>
+    <script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-8PGT98XQTN');</script>
+</head>
+<body>
+    
+    <div class="page">
+        <header class="site-header">
+            <a class="site-name" href="/">Akhil Bodahanapati</a>
+            <div class="header-right">
+                <nav class="tabs"><a href="/">Home</a><a href="/projects.html">Projects</a><a href="/writing.html" aria-current="page">Writing</a></nav>
+                <div class="theme-switch" role="group" aria-label="Theme">
+                    <button type="button" data-theme="black" aria-pressed="true">black</button>
+                    <button type="button" data-theme="white" aria-pressed="false">white</button>
+                </div>
+            </div>
+        </header>
+        <main>
+            <a class="back" href="/writing.html">&larr; Writing</a>
+            <h1>Storing messages that delete themselves</h1>
+            <div class="meta-line">Nov 2026 · Go, SQLite · <a class="inline-link" href="https://github.com/AkhilBod/ephemeral-store" target="_blank" rel="noopener">github.com/AkhilBod/ephemeral-store</a></div>
+            <article class="prose">
+<p>Most databases are built around keeping data. A disappearing-message app spends a lot of its time getting rid of it. Every opened message has to go, and every unopened one has to go once it's old enough. I wanted to know how much it costs to do that the normal way, with row deletes, and whether a storage layout built around deletion does better.</p>
+<p>Short version: on a simulated 45 days of chat, a simple segment-file store in Go was about 7x faster than SQLite in total, and inbox reads were about 3x faster. But my first version used 10x more disk than it needed to, and fixing that took a compaction step I hadn't planned on.</p>
+<p>Everything ran on an M3 MacBook Air with made-up traffic, so the ratios matter more than the exact numbers.</p>
+
+<h2>The workload</h2>
+<p>1,000 users, each with about 20 friends, sending 40 messages a day for 45 days. That's 1.8M messages. Traffic follows a daily curve with a lunch bump and a bigger evening peak. Message sizes are mostly a few hundred bytes, since media would live in a blob store and the message just points to it.</p>
+<p>90% of messages get opened, on average about 2 hours after they're sent, and are deleted when opened. The other 10% are never opened and get deleted after 30 days. Every so often, a random user loads their 20 newest unopened messages. Every store replays exactly the same list of operations.</p>
+
+<h2>The baseline</h2>
+<p>One SQLite table, with an index on recipient and send time for the inbox and an index on expiry time. Opening a message deletes its row. Once an hour, one query deletes everything past its expiry. I turned off syncing to disk so it wouldn't be paying for durability the other store doesn't have.</p>
+<p>With a transaction per operation it took 76.5 seconds of work. Grouping each hour's writes into one transaction brought that to 45.9 seconds. Most of that time is inserts and deletes, since every one of them updates the table and both indexes.</p>
+
+<h2>Segment files</h2>
+<p>The other store doesn't delete messages one by one. Each message is appended to a file for the day its 30-day limit runs out. Every message sent on Monday expires on the same day, so it all lands in the same file. When that day comes, the whole file gets deleted. No index updates and no row-by-row work.</p>
+<p>The index of which messages are where, and each user's inbox, live in memory. Opening a message removes it from memory right away and appends a small "this is gone" marker to its file. That marker is what lets the store rebuild its index after a restart. It reads every file, skips anything with a marker, and is back up in 29 ms for 125,000 live messages.</p>
+
+<h2>The disk problem</h2>
+<p>The first run looked great on speed and bad on disk:</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Store</th><th class="n">Total time</th><th class="n">Average disk</th></tr></thead>
+<tbody>
+<tr><td>SQLite, transaction per hour</td><td class="n">45.9 s</td><td class="n">74 MB</td></tr>
+<tr><td>Segments</td><td class="n">6.8 s</td><td class="n bad">347 MB</td></tr>
+</tbody>
+</table></div>
+<p>Only 33 MB of messages were actually unopened at any time. The problem is that 90% of messages are opened within a few hours, but their bytes stay in the file for the full 30 days, until the whole file expires. So the store was holding about 10 times more data than it needed.</p>
+<p>The fix was compaction. After each hourly expiry check, any file where less than some share of the bytes are still live gets rewritten with just the live messages, and the old file is deleted. The question was where to set that cutoff, since every rewrite is extra writing.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Rewrite a file when live share is under</th><th class="n">Average disk</th><th class="n">Total written</th><th class="n">Extra writes</th></tr></thead>
+<tbody>
+<tr><td>Never</td><td class="n bad">347 MB</td><td class="n">779 MB</td><td class="n">0%</td></tr>
+<tr><td>25%</td><td class="n">52 MB</td><td class="n">988 MB</td><td class="n">27%</td></tr>
+<tr><td>50%</td><td class="n">51 MB</td><td class="n">1,355 MB</td><td class="n bad">74%</td></tr>
+</tbody>
+</table></div>
+<p>25% was the clear pick. Disk went from 347 MB to 52 MB, which beats SQLite's 74 MB, for 27% more writing. Going to 50% saved one more megabyte and almost tripled the extra writes, because it keeps rewriting the same file every time a few more messages get opened.</p>
+<p>It works so well because of how lopsided the workload is. Most messages die within hours, so a file drops below 25% live fast, gets rewritten once, and the few survivors mostly sit there until the file expires.</p>
+
+<h2>All of it together</h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Store</th><th class="n">Total time</th><th class="n">Inbox p50</th><th class="n">Inbox p99</th><th class="n">Average disk</th></tr></thead>
+<tbody>
+<tr><td>SQLite, transaction per operation</td><td class="n">76.5 s</td><td class="n">45 µs</td><td class="n">69 µs</td><td class="n">58 MB</td></tr>
+<tr><td>SQLite, transaction per hour</td><td class="n">45.9 s</td><td class="n">58 µs</td><td class="n">82 µs</td><td class="n">74 MB</td></tr>
+<tr><td>Segments, compact under 25%</td><td class="n">6.7 s</td><td class="n">14 µs</td><td class="n">22 µs</td><td class="n">52 MB</td></tr>
+</tbody>
+</table></div>
+<p class="note">Total time is time spent inside the store across all 1.8M sends, 1.6M opens, 1,080 expiry checks and 90,000 inbox loads.</p>
+<p>The test that convinced me any of this was right replays the workload against the segment store and a plain Go map side by side, then checks every user's inbox every few simulated days, with and without compaction, and again after a restart. It caught one real bug, which turned out to be my expiry rule and the test's expiry rule not matching.</p>
+
+<h2>What's unfair about this</h2>
+<p>A lot. SQLite is a general database and this is a single-purpose store that only has to answer one question. I used the pure Go SQLite driver, which is slower than the C one. Neither side syncs to disk. And the segment store keeps its whole index in memory, which SQLite doesn't need to do.</p>
+<p>There's also a real behavior difference. Files are grouped by day, so an unopened message can stick around up to 24 hours past its 30 days. Hourly files would fix that, at the cost of 24 times more files.</p>
+<p>If I kept going, I'd add syncing and measure what it costs per message, and spread users across several stores to see how the in-memory index holds up when it doesn't fit on one machine.</p>
+<p>The code, the workload generator and the test are on <a href="https://github.com/AkhilBod/ephemeral-store" target="_blank" rel="noopener">GitHub</a>.</p>
+            </article>
+        </main>
+        <footer class="site-footer">
+            <span>&copy; 2026 Akhil Bodahanapati</span>
+            <nav>
+                <a href="https://github.com/AkhilBod" target="_blank" rel="noopener">GitHub</a>
+                <a href="https://linkedin.com/in/akhil-bod" target="_blank" rel="noopener">LinkedIn</a>
+                <a href="mailto:akkiisan9@gmail.com">Email</a>
+            </nav>
+        </footer>
+    </div>
+    <script src="/site.js"></script>
+    
+</body>
+</html>
